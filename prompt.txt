@@ -1,0 +1,13 @@
+Create a C Windows project. The project should contain:
+
+A speedhack DLL. It's purpose is to be injected to programs and change their speed by overriding the timer functions. You should use the files in the `SpeedhackDLL` directory as base. This DLL should also export functions to modify the `speed` variable and support it being updated from unknown places, and export a function to return the speed value. This DLL needs to be compiled twice, as 32-bit and as 64-bit. The default speed should be 2.
+
+An injector. This program when called receives as first argument a PID, and injects the speedhack DLL into it using CreateRemoteThread+LoadLibrary. This program needs to return as exit code the value returned from LoadLibrary during the injection. It needs to return a value that is easy to distinguise between error code and valid HANDLE value. If it was called with a second argument, it infers it as a HANDLE value, and instead of injecting the DLL, it cleans it using CreateRemoteThread+FreeLibrary. This program also needs to be compiled twice, as 32-bit and as 64-bit.
+
+The main app. The app should run in the background and listen, either actively or as registered hot key, whatever works.
+When the key F20 is pressed, the app finds the program running in the foreground (the active/focused program). If the DLL was already injected, it frees it using the injector, otherwise it injects it using the injector to the program. It saves in a hash map the HANDLE values returned from the injector for each process, and with it also keeps track of all programs already injected. The app may assume that no program was injected before it starts running. When the program exits, it should try to free the DLL from all the injected programs.
+When the key F21 is pressed, if the DLL is injected to the program in the foreground, it should increase its speed by 0.125.
+When the key F22 is pressed, if the DLL is injected to the program in the foreground, it should decrease its speed by 0.125.
+For every action when F20-F22 is pressed, it should issue an alert as a non-responsive non-blocking semi-transparent small overlay at the top-middle area of the screen with a short descriptive message that disappears over 2 seconds. If an error occured, it should issue it the same, but with red text color. The overlay should not take focus from the foreground program, and needs to have dark gray ellipsis background with blue text color on it.
+
+Split every component to its own directory and create a Makefile for each one and a main one to manage them all.

@@ -1,0 +1,44 @@
+#include "common.h"
+
+typedef ULONGLONG(WINAPI* GetTickCount64Type)(void);
+
+static ULONGLONG start = 0;
+static ULONGLONG base_scaled = 0;
+static double last_speed = 2.0;
+static GetTickCount64Type original;
+static GetTickCount64Type target_GetTickCount64;
+static void* backup;
+
+static ULONGLONG WINAPI HookFunc(void) {
+    LOG(GetTickCount64);
+    ULONGLONG now = original();
+    double cur_speed = speed;
+    if (cur_speed != last_speed) {
+        base_scaled = base_scaled + (ULONGLONG)((now - start) * last_speed);
+        start = now;
+        last_speed = cur_speed;
+    }
+    return base_scaled + (ULONGLONG)((now - start) * cur_speed);
+}
+
+static void attach() {
+    HMODULE kernel32 = GetModuleHandleA("kernel32.dll");
+    target_GetTickCount64 = (GetTickCount64Type)(void*)GetProcAddress(kernel32, "GetTickCount64");
+    original = (GetTickCount64Type)(void*)GetProcAddress(kernelbase, "GetTickCount64");
+    if (target_GetTickCount64 && original) {
+        start = original();
+        base_scaled = start;
+        last_speed = speed;
+        backup = HookFunction((void*)target_GetTickCount64, HookFunc);
+    }
+}
+
+static void detach() {
+    if (backup && target_GetTickCount64) {
+        BackupHook(backup, (void*)target_GetTickCount64);
+        free(backup);
+        backup = NULL;
+    }
+}
+
+struct HOOK GetTickCount64Hook = { attach, detach };

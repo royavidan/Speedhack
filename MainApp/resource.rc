@@ -1,0 +1,5 @@
+#include <windows.h>
+#include "resource.h"
+
+IDI_APP_ICON ICON "icon.ico"
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
