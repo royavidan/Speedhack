@@ -26,8 +26,9 @@ static void attach() {
     target_GetTickCount64 = (GetTickCount64Type)(void*)GetProcAddress(kernel32, "GetTickCount64");
     original = (GetTickCount64Type)(void*)GetProcAddress(kernelbase, "GetTickCount64");
     if (target_GetTickCount64 && original) {
-        start = original();
-        base_scaled = start;
+        ULONGLONG now = original();
+        start = now;
+        base_scaled = now + (g_persistState ? g_persistState->tick64_offset : 0);
         last_speed = speed;
         backup = HookFunction((void*)target_GetTickCount64, HookFunc);
     }
@@ -35,7 +36,15 @@ static void attach() {
 
 static void detach() {
     if (backup && target_GetTickCount64) {
-        BackupHook(backup, (void*)target_GetTickCount64);
+        if (g_persistState && original) {
+            ULONGLONG now = original();
+            ULONGLONG cur_scaled = base_scaled + (ULONGLONG)((now - start) * speed);
+            g_persistState->tick64_offset = cur_scaled - now;
+            void* tmp = HookFunction((void*)target_GetTickCount64, g_persistState->thunk_GetTickCount64);
+            free(tmp);
+        } else {
+            BackupHook(backup, (void*)target_GetTickCount64);
+        }
         free(backup);
         backup = NULL;
     }

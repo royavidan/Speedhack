@@ -5,7 +5,7 @@ COMMON_FLAGS = -Wall -Wextra -Wno-unknown-pragmas -DBUILDING_SPEEDHACK_DLL
 RELEASE_FLAGS = $(COMMON_FLAGS) -O2 -DNDEBUG
 DEBUG_FLAGS = $(COMMON_FLAGS) -g -O0
 
-LDFLAGS = -luser32 -lkernel32
+LDFLAGS = -static-libgcc -luser32 -lkernel32
 LDFLAGS32 = $(LDFLAGS) -Wl,--kill-at
 LDFLAGS64 = $(LDFLAGS) -Wl,--image-base,0x64000000 -Wl,--disable-high-entropy-va
 

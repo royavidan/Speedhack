@@ -37,18 +37,29 @@ static void WINAPI HookFunc(LPSYSTEMTIME time) {
 }
 
 static void attach() {
-    SYSTEMTIME sys;
-    GetSystemTime(&sys);
-    start = SystemTimeToNumber(&sys);
-    base_scaled = start;
-    last_speed = speed;
     target_func = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetSystemTime");
     original = (GetSystemTimeType)(void*)GetProcAddress(kernelbase, "GetSystemTime");
+    SYSTEMTIME sys;
+    original(&sys);
+    uint64_t now = SystemTimeToNumber(&sys);
+    start = now;
+    base_scaled = (uint64_t)((int64_t)now + (g_persistState ? g_persistState->systime_offset : 0));
+    last_speed = speed;
     backup = HookFunction(target_func, HookFunc);
 }
 
 static void detach() {
-    BackupHook(backup, target_func);
+    if (g_persistState && target_func && original) {
+        SYSTEMTIME sys;
+        original(&sys);
+        uint64_t now = SystemTimeToNumber(&sys);
+        uint64_t cur_scaled = base_scaled + (uint64_t)((now - start) * speed);
+        g_persistState->systime_offset = (int64_t)(cur_scaled - now);
+        void* tmp = HookFunction(target_func, g_persistState->thunk_GetSystemTime);
+        free(tmp);
+    } else {
+        BackupHook(backup, target_func);
+    }
     free(backup);
     backup = NULL;
 }

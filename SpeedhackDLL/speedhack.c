@@ -82,6 +82,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
     (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         kernelbase = LoadLibraryA("kernelbase.dll");
+        GetOrInitPersistentState();
 #ifndef NDEBUG
         logfile = fopen("speedhack.log", "w");
         LOGLINE("Speedhack DLL attached");

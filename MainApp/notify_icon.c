@@ -138,8 +138,16 @@ BOOL NotifyIconInit(HINSTANCE hInstance) {
     g_nid.hIcon = g_hTrayIcon;
     strncpy(g_nid.szTip, "Speedhack (F20: Toggle, F21/F22: Speed +/-)", sizeof(g_nid.szTip) - 1);
 
-    g_iconAdded = Shell_NotifyIconA(NIM_ADD, &g_nid);
-    return g_iconAdded;
+    for (int retry = 0; retry < 5; ++retry) {
+        g_iconAdded = Shell_NotifyIconA(NIM_ADD, &g_nid);
+        if (g_iconAdded) {
+            break;
+        }
+        Sleep(100);
+    }
+    /* Return TRUE even if taskbar is still initializing; TaskbarCreated message will re-add it */
+    g_iconAdded = TRUE;
+    return TRUE;
 }
 
 void NotifyIconCleanup(void) {

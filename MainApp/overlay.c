@@ -1,30 +1,145 @@
 #include "overlay.h"
+#include <dwmapi.h>
 #include <stdio.h>
 #include <string.h>
 
-#define OVERLAY_CLASS_NAME "SpeedhackOverlayWndClass"
-#define OVERLAY_WIDTH      340
-#define OVERLAY_HEIGHT     64
-#define OVERLAY_TOP_OFFSET 28
+#define OVERLAY_CLASS_NAME        "SpeedhackOverlayWndClass"
+#define FLIP_BREAKER_CLASS_NAME   "SpeedhackFlipBreakerWndClass"
 
-#define OVERLAY_TIMER_ID   1001
-#define OVERLAY_TIMER_MS   30
-#define OVERLAY_DURATION   2000
-#define OVERLAY_MAX_ALPHA  220
+#define OVERLAY_WIDTH             340
+#define OVERLAY_HEIGHT            64
+#define OVERLAY_TOP_OFFSET        28
 
-/* Color key used to make area outside the ellipse completely transparent */
-#define COLORKEY_RGB       RGB(255, 0, 255)
-/* Dark gray background for the ellipse */
-#define BG_DARK_GRAY_RGB   RGB(48, 48, 52)
+#define OVERLAY_TIMER_ID          1001
+#define OVERLAY_TIMER_MS          30
+#define OVERLAY_DURATION          2000
+#define OVERLAY_MAX_ALPHA         220
+
+/* Dark gray background for the overlay badge */
+#define BG_DARK_GRAY_RGB          RGB(48, 48, 52)
 /* Blue text for normal actions, red text for errors */
-#define TEXT_BLUE_RGB      RGB(55, 165, 255)
-#define TEXT_RED_RGB       RGB(255, 65, 65)
+#define TEXT_BLUE_RGB             RGB(55, 165, 255)
+#define TEXT_RED_RGB              RGB(255, 65, 65)
 
 static HWND g_hOverlay = NULL;
+static HWND g_hFlipBreaker = NULL;
+static HWND g_fullscreenRgnTarget = NULL;
+static HINSTANCE g_hInstance = NULL;
 static HFONT g_hFont = NULL;
 static char g_alertText[256] = { 0 };
 static BOOL g_isError = FALSE;
 static DWORD g_alertStartTick = 0;
+
+static void ApplyRoundedRegion(HWND hwnd) {
+    /*
+     * Equivalent of CSS border-radius: 50% pill/capsule corner radius
+     * (semicircular ends where corner ellipse diameter = height).
+     */
+    HRGN hRgn = CreateRoundRectRgn(0, 0, OVERLAY_WIDTH + 1, OVERLAY_HEIGHT + 1, OVERLAY_HEIGHT, OVERLAY_HEIGHT);
+    if (hRgn) {
+        if (!SetWindowRgn(hwnd, hRgn, TRUE)) {
+            DeleteObject(hRgn);
+        }
+    }
+}
+
+static void EnsureFullscreenComposited(HWND fgRoot, const RECT* pMonRect) {
+    if (!fgRoot || !IsWindow(fgRoot) || fgRoot == g_hOverlay || fgRoot == g_hFlipBreaker || !pMonRect) {
+        return;
+    }
+
+    char className[64] = { 0 };
+    if (GetClassNameA(fgRoot, className, sizeof(className))) {
+        if (_stricmp(className, "Progman") == 0 ||
+            _stricmp(className, "WorkerW") == 0 ||
+            _stricmp(className, "Shell_TrayWnd") == 0 ||
+            _stricmp(className, "Shell_SecondaryTrayWnd") == 0) {
+            return;
+        }
+    }
+
+    RECT rcFg;
+    if (!GetWindowRect(fgRoot, &rcFg)) {
+        return;
+    }
+
+    int fgW = rcFg.right - rcFg.left;
+    int fgH = rcFg.bottom - rcFg.top;
+    int monW = pMonRect->right - pMonRect->left;
+    int monH = pMonRect->bottom - pMonRect->top;
+    LONG style = GetWindowLongA(fgRoot, GWL_STYLE);
+
+    BOOL isFullscreenOrPopup = ((style & WS_POPUP) != 0) ||
+                               (fgW >= (monW * 3) / 4 && fgH >= (monH * 3) / 4);
+    if (!isFullscreenOrPopup) {
+        return;
+    }
+
+    /*
+     * Force DWM and OpenGL/DirectFlip drivers (such as nvoglv64.dll in Balatro) out of
+     * unredirected hardware flip and into DWM composition:
+     * 1. Extend a 1px DWM frame margin into the client area.
+     * 2. Subtract a 2x2 corner pixel (0,0)-(2,2) from a 16384x16384 window region via
+     *    CombineRgn(..., RGN_DIFF) and apply it with SetWindowRgn. This converts the
+     *    window's kernel SYSRGN (WNDOBJ) from SIMPLEREGION to COMPLEXREGION without
+     *    clipping any visible area, preventing unredirected OpenGL hardware flip from
+     *    bypassing DWM overlays.
+     */
+    MARGINS margins = { 0, 0, 0, 1 };
+    DwmExtendFrameIntoClientArea(fgRoot, &margins);
+
+    HRGN hCheck = CreateRectRgn(0, 0, 0, 0);
+    int rgnType = ERROR;
+    if (hCheck) {
+        rgnType = GetWindowRgn(fgRoot, hCheck);
+        DeleteObject(hCheck);
+    }
+
+    if (rgnType != COMPLEXREGION) {
+        HRGN hFull = CreateRectRgn(0, 0, 16384, 16384);
+        HRGN hHole = CreateRectRgn(0, 0, 2, 2);
+        if (hFull && hHole) {
+            CombineRgn(hFull, hFull, hHole, RGN_DIFF);
+            DeleteObject(hHole);
+            if (SetWindowRgn(fgRoot, hFull, TRUE)) {
+                g_fullscreenRgnTarget = fgRoot;
+                SetWindowPos(
+                    fgRoot,
+                    NULL,
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER |
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS
+                );
+            } else {
+                DeleteObject(hFull);
+            }
+        } else {
+            if (hFull) DeleteObject(hFull);
+            if (hHole) DeleteObject(hHole);
+        }
+    }
+}
+
+static LRESULT CALLBACK FlipBreakerWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_MOUSEACTIVATE:
+            return MA_NOACTIVATEANDEAT;
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+    }
+    return DefWindowProcA(hwnd, msg, wParam, lParam);
+}
 
 static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
@@ -42,8 +157,9 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             return 0;
 
         case WM_DESTROY:
-            g_hOverlay = NULL;
-            PostQuitMessage(0);
+            if (hwnd == g_hOverlay) {
+                g_hOverlay = NULL;
+            }
             return 0;
 
         case WM_TIMER:
@@ -52,12 +168,31 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 if (elapsed >= OVERLAY_DURATION) {
                     KillTimer(hwnd, OVERLAY_TIMER_ID);
                     ShowWindow(hwnd, SW_HIDE);
+                    if (g_hFlipBreaker && IsWindow(g_hFlipBreaker)) {
+                        ShowWindow(g_hFlipBreaker, SW_HIDE);
+                    }
                 } else {
                     /* Disappear smoothly over 2 seconds */
                     DWORD remaining = OVERLAY_DURATION - elapsed;
                     BYTE alpha = (BYTE)((OVERLAY_MAX_ALPHA * remaining) / OVERLAY_DURATION);
                     if (alpha < 1) alpha = 1;
-                    SetLayeredWindowAttributes(hwnd, COLORKEY_RGB, alpha, LWA_COLORKEY | LWA_ALPHA);
+                    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+
+                    /* Keep flip-breaker right behind overlay and keep overlay at top of Z-order */
+                    if (g_hFlipBreaker && IsWindow(g_hFlipBreaker)) {
+                        SetWindowPos(
+                            g_hFlipBreaker,
+                            HWND_TOPMOST,
+                            0, 0, 0, 0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                        );
+                    }
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+                    );
                 }
                 return 0;
             }
@@ -76,23 +211,20 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             HBITMAP memBmp = CreateCompatibleBitmap(hdc, w, h);
             HBITMAP oldBmp = (HBITMAP)SelectObject(memDC, memBmp);
 
-            /* Fill outer rectangle with color key so only the ellipse is visible */
-            HBRUSH keyBrush = CreateSolidBrush(COLORKEY_RGB);
-            FillRect(memDC, &rc, keyBrush);
-            DeleteObject(keyBrush);
+            /* Fill background with dark gray (window region clips exterior to 50% rounded shape) */
+            HBRUSH bgBrush = CreateSolidBrush(BG_DARK_GRAY_RGB);
+            FillRect(memDC, &rc, bgBrush);
 
-            /* Draw dark gray ellipse background */
-            HBRUSH ellipseBrush = CreateSolidBrush(BG_DARK_GRAY_RGB);
-            HPEN ellipsePen = CreatePen(PS_SOLID, 1, BG_DARK_GRAY_RGB);
-            HBRUSH oldBrush = (HBRUSH)SelectObject(memDC, ellipseBrush);
-            HPEN oldPen = (HPEN)SelectObject(memDC, ellipsePen);
+            HPEN shapePen = CreatePen(PS_SOLID, 1, BG_DARK_GRAY_RGB);
+            HBRUSH oldBrush = (HBRUSH)SelectObject(memDC, bgBrush);
+            HPEN oldPen = (HPEN)SelectObject(memDC, shapePen);
 
-            Ellipse(memDC, 1, 1, w - 1, h - 1);
+            RoundRect(memDC, 0, 0, w, h, h, h);
 
             SelectObject(memDC, oldBrush);
             SelectObject(memDC, oldPen);
-            DeleteObject(ellipseBrush);
-            DeleteObject(ellipsePen);
+            DeleteObject(bgBrush);
+            DeleteObject(shapePen);
 
             /* Draw centered text (blue for normal actions, red for errors) */
             SetBkMode(memDC, TRANSPARENT);
@@ -103,7 +235,7 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 oldFont = (HFONT)SelectObject(memDC, g_hFont);
             }
 
-            RECT textRect = { 16, 4, w - 16, h - 4 };
+            RECT textRect = { 20, 4, w - 20, h - 4 };
             DrawTextA(memDC, g_alertText, -1, &textRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
             if (oldFont) {
@@ -123,7 +255,56 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
     return DefWindowProcA(hwnd, msg, wParam, lParam);
 }
 
+static BOOL CreateOverlayWindow(void) {
+    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
+    int posX = (screenWidth - OVERLAY_WIDTH) / 2;
+    int posY = OVERLAY_TOP_OFFSET;
+
+    DWORD breakerExStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    DWORD overlayExStyle = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+
+    if (!g_hFlipBreaker || !IsWindow(g_hFlipBreaker)) {
+        g_hFlipBreaker = CreateWindowExA(
+            breakerExStyle,
+            FLIP_BREAKER_CLASS_NAME,
+            "",
+            WS_POPUP,
+            posX + OVERLAY_WIDTH / 2, posY + OVERLAY_HEIGHT / 2,
+            2, 2,
+            NULL, NULL, g_hInstance, NULL
+        );
+    }
+
+    g_hOverlay = CreateWindowExA(
+        overlayExStyle,
+        OVERLAY_CLASS_NAME,
+        "SpeedhackOverlay",
+        WS_POPUP,
+        posX, posY,
+        OVERLAY_WIDTH, OVERLAY_HEIGHT,
+        NULL, NULL, g_hInstance, NULL
+    );
+
+    if (!g_hOverlay) {
+        return FALSE;
+    }
+
+    ApplyRoundedRegion(g_hOverlay);
+    SetLayeredWindowAttributes(g_hOverlay, 0, OVERLAY_MAX_ALPHA, LWA_ALPHA);
+    return TRUE;
+}
+
 BOOL OverlayInit(HINSTANCE hInstance) {
+    g_hInstance = hInstance;
+
+    WNDCLASSEXA wcBreaker;
+    memset(&wcBreaker, 0, sizeof(wcBreaker));
+    wcBreaker.cbSize = sizeof(WNDCLASSEXA);
+    wcBreaker.lpfnWndProc = FlipBreakerWndProc;
+    wcBreaker.hInstance = hInstance;
+    wcBreaker.lpszClassName = FLIP_BREAKER_CLASS_NAME;
+    RegisterClassExA(&wcBreaker);
+
     WNDCLASSEXA wc;
     memset(&wc, 0, sizeof(wc));
     wc.cbSize = sizeof(WNDCLASSEXA);
@@ -136,37 +317,17 @@ BOOL OverlayInit(HINSTANCE hInstance) {
         return FALSE;
     }
 
-    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    int posX = (screenWidth - OVERLAY_WIDTH) / 2;
-    int posY = OVERLAY_TOP_OFFSET;
-
-    DWORD exStyle = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
-                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-
-    g_hOverlay = CreateWindowExA(
-        exStyle,
-        OVERLAY_CLASS_NAME,
-        "SpeedhackOverlay",
-        WS_POPUP,
-        posX, posY,
-        OVERLAY_WIDTH, OVERLAY_HEIGHT,
-        NULL, NULL, hInstance, NULL
-    );
-
-    if (!g_hOverlay) {
-        return FALSE;
+    if (!g_hFont) {
+        g_hFont = CreateFontA(
+            -19, 0, 0, 0,
+            FW_BOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+            "Segoe UI"
+        );
     }
 
-    g_hFont = CreateFontA(
-        -19, 0, 0, 0,
-        FW_BOLD, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS,
-        "Segoe UI"
-    );
-
-    SetLayeredWindowAttributes(g_hOverlay, COLORKEY_RGB, OVERLAY_MAX_ALPHA, LWA_COLORKEY | LWA_ALPHA);
-    return TRUE;
+    return CreateOverlayWindow();
 }
 
 HWND OverlayGetWindow(void) {
@@ -174,36 +335,90 @@ HWND OverlayGetWindow(void) {
 }
 
 void OverlayShowAlert(const char* message, BOOL isError) {
-    if (!g_hOverlay || !message) return;
+    if (!message) return;
+
+    if (!g_hOverlay || !IsWindow(g_hOverlay)) {
+        if (!CreateOverlayWindow()) {
+            return;
+        }
+    }
 
     strncpy(g_alertText, message, sizeof(g_alertText) - 1);
     g_alertText[sizeof(g_alertText) - 1] = '\0';
     g_isError = isError;
     g_alertStartTick = GetTickCount();
 
-    int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    int posX = (screenWidth - OVERLAY_WIDTH) / 2;
+    HWND fgWnd = GetForegroundWindow();
+    HWND fgRoot = NULL;
+    if (fgWnd && fgWnd != g_hOverlay && fgWnd != g_hFlipBreaker) {
+        fgRoot = GetAncestor(fgWnd, GA_ROOT);
+    }
+
+    int screenW = GetSystemMetrics(SM_CXSCREEN);
+    int screenH = GetSystemMetrics(SM_CYSCREEN);
+    RECT monRect = { 0, 0, screenW, screenH };
+    int posX = (screenW - OVERLAY_WIDTH) / 2;
     int posY = OVERLAY_TOP_OFFSET;
 
-    SetLayeredWindowAttributes(g_hOverlay, COLORKEY_RGB, OVERLAY_MAX_ALPHA, LWA_COLORKEY | LWA_ALPHA);
+    HMONITOR hMon = MonitorFromWindow(fgRoot ? fgRoot : g_hOverlay, MONITOR_DEFAULTTONEAREST);
+    if (hMon) {
+        MONITORINFO mi;
+        memset(&mi, 0, sizeof(mi));
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoA(hMon, &mi)) {
+            monRect = mi.rcMonitor;
+            int monWidth = mi.rcMonitor.right - mi.rcMonitor.left;
+            posX = mi.rcMonitor.left + (monWidth - OVERLAY_WIDTH) / 2;
+            posY = mi.rcMonitor.top + OVERLAY_TOP_OFFSET;
+        }
+    }
+
+    EnsureFullscreenComposited(fgRoot, &monRect);
+
+    /* Position the 2x2 non-layered flip-breaker directly underneath the center of the overlay */
+    if (g_hFlipBreaker && IsWindow(g_hFlipBreaker)) {
+        SetWindowPos(
+            g_hFlipBreaker,
+            HWND_TOPMOST,
+            posX + OVERLAY_WIDTH / 2,
+            posY + OVERLAY_HEIGHT / 2,
+            2, 2,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
+        );
+    }
+
+    ApplyRoundedRegion(g_hOverlay);
+    SetLayeredWindowAttributes(g_hOverlay, 0, OVERLAY_MAX_ALPHA, LWA_ALPHA);
+
     SetWindowPos(
         g_hOverlay,
         HWND_TOPMOST,
         posX, posY,
         OVERLAY_WIDTH, OVERLAY_HEIGHT,
-        SWP_NOACTIVATE | SWP_SHOWWINDOW
+        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
     );
-    InvalidateRect(g_hOverlay, NULL, TRUE);
-    UpdateWindow(g_hOverlay);
+    RedrawWindow(g_hOverlay, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME);
 
     SetTimer(g_hOverlay, OVERLAY_TIMER_ID, OVERLAY_TIMER_MS, NULL);
 }
 
 void OverlayCleanup(void) {
+    if (g_fullscreenRgnTarget && IsWindow(g_fullscreenRgnTarget)) {
+        SetWindowRgn(g_fullscreenRgnTarget, NULL, FALSE);
+        g_fullscreenRgnTarget = NULL;
+    }
     if (g_hOverlay) {
-        KillTimer(g_hOverlay, OVERLAY_TIMER_ID);
-        DestroyWindow(g_hOverlay);
+        if (IsWindow(g_hOverlay)) {
+            KillTimer(g_hOverlay, OVERLAY_TIMER_ID);
+            DestroyWindow(g_hOverlay);
+        }
         g_hOverlay = NULL;
+    }
+    if (g_hFlipBreaker) {
+        if (IsWindow(g_hFlipBreaker)) {
+            DestroyWindow(g_hFlipBreaker);
+        }
+        g_hFlipBreaker = NULL;
     }
     if (g_hFont) {
         DeleteObject(g_hFont);

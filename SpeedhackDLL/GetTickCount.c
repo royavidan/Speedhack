@@ -22,16 +22,25 @@ static DWORD WINAPI HookFunc(void) {
 }
 
 static void attach() {
-    start = GetTickCount();
-    base_scaled = start;
-    last_speed = speed;
     target_func = (void*)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetTickCount");
     original = (GetTickCountType)(void*)GetProcAddress(kernelbase, "GetTickCount");
+    DWORD now = original();
+    start = now;
+    base_scaled = now + (g_persistState ? g_persistState->tick_offset : 0);
+    last_speed = speed;
     backup = HookFunction(target_func, HookFunc);
 }
 
 static void detach() {
-    BackupHook(backup, target_func);
+    if (g_persistState && target_func && original) {
+        DWORD now = original();
+        DWORD cur_scaled = base_scaled + (DWORD)((now - start) * speed);
+        g_persistState->tick_offset = cur_scaled - now;
+        void* tmp = HookFunction(target_func, g_persistState->thunk_GetTickCount);
+        free(tmp);
+    } else {
+        BackupHook(backup, target_func);
+    }
     free(backup);
     backup = NULL;
 }

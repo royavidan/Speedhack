@@ -10,6 +10,7 @@
 #include "hashmap.h"
 #include "overlay.h"
 #include "notify_icon.h"
+#include "agy_helper.h"
 #include "../Injector/injector.h"
 
 #ifdef NDEBUG
@@ -25,6 +26,7 @@
 #define HOTKEY_F20_ID 1
 #define HOTKEY_F21_ID 2
 #define HOTKEY_F22_ID 3
+#define HOTKEY_F19_ID 4
 
 #define POLL_TIMER_ID 2001
 #define POLL_INTERVAL_MS 25
@@ -32,8 +34,8 @@
 
 static ProcessHashMap g_processMap;
 static BOOL g_cleanedUp = FALSE;
-static DWORD g_lastKeyTick[3] = { 0, 0, 0 }; /* 0: F20, 1: F21, 2: F22 */
-static BOOL g_wasKeyDown[3] = { FALSE, FALSE, FALSE };
+static DWORD g_lastKeyTick[4] = { 0, 0, 0, 0 }; /* 0: F20, 1: F21, 2: F22, 3: F19 */
+static BOOL g_wasKeyDown[4] = { FALSE, FALSE, FALSE, FALSE };
 
 static BOOL FileExists(const char* path) {
     DWORD attr = GetFileAttributesA(path);
@@ -458,7 +460,6 @@ static void HandleSpeedChange(double delta) {
              (delta > 0.0) ? "F21" : "F22", delta);
     DWORD pid = 0;
     if (!GetForegroundTargetPid(&pid)) {
-        OverlayShowAlert("Error: No active target window", TRUE);
         return;
     }
 
@@ -470,8 +471,7 @@ static void HandleSpeedChange(double delta) {
     }
 
     if (!existing) {
-        LOG_ERR("Cannot change speed: DLL is not injected in foreground PID %lu", (unsigned long)pid);
-        OverlayShowAlert("Error: DLL not injected", TRUE);
+        LOG_INFO("Ignoring speed change: DLL is not injected in foreground PID %lu", (unsigned long)pid);
         return;
     }
 
@@ -500,6 +500,8 @@ static void TriggerKeyAction(int idx) {
         HandleSpeedChange(0.125);
     } else if (idx == 2) {
         HandleSpeedChange(-0.125);
+    } else if (idx == 3) {
+        AgyHandleHotkey();
     }
 }
 
@@ -538,8 +540,9 @@ static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
 }
 
 static void PollHotkeys(void) {
-    const int vkeys[3] = { VK_F20, VK_F21, VK_F22 };
-    for (int i = 0; i < 3; ++i) {
+    const int vkeys[4] = { VK_F20, VK_F21, VK_F22, VK_F19 };
+    int count = AgyIsHotkeyEnabled() ? 4 : 3;
+    for (int i = 0; i < count; ++i) {
         BOOL down = (GetAsyncKeyState(vkeys[i]) & 0x8000) != 0;
         if (down && !g_wasKeyDown[i]) {
             g_wasKeyDown[i] = TRUE;
@@ -550,7 +553,58 @@ static void PollHotkeys(void) {
     }
 }
 
+static void EnableDpiAwareness(void) {
+    HMODULE hUser32 = GetModuleHandleA("user32.dll");
+    if (hUser32) {
+        typedef BOOL (WINAPI *SetProcessDpiAwarenessContext_t)(HANDLE);
+        SetProcessDpiAwarenessContext_t fnSetDpiCtx =
+            (SetProcessDpiAwarenessContext_t)(void*)GetProcAddress(hUser32, "SetProcessDpiAwarenessContext");
+        if (fnSetDpiCtx) {
+            /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4 */
+            if (fnSetDpiCtx((HANDLE)(LONG_PTR)-4)) {
+                return;
+            }
+        }
+        typedef BOOL (WINAPI *SetProcessDPIAware_t)(void);
+        SetProcessDPIAware_t fnSetDpiAware =
+            (SetProcessDPIAware_t)(void*)GetProcAddress(hUser32, "SetProcessDPIAware");
+        if (fnSetDpiAware) {
+            fnSetDpiAware();
+        }
+    }
+}
+
+static void CloseExistingInstances(void) {
+    DWORD selfPid = GetCurrentProcessId();
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        HWND hOldTray = FindWindowA("SpeedhackNotifyIconWndClass", NULL);
+        if (!hOldTray) {
+            break;
+        }
+        DWORD oldPid = 0;
+        GetWindowThreadProcessId(hOldTray, &oldPid);
+        if (oldPid == 0 || oldPid == selfPid) {
+            break;
+        }
+        DWORD_PTR res = 0;
+        SendMessageTimeoutA(hOldTray, WM_CLOSE, 0, 0, SMTO_ABORTIFHUNG, 400, &res);
+        Sleep(100);
+        if (IsProcessAlive(oldPid)) {
+            HANDLE hOldProc = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, oldPid);
+            if (hOldProc) {
+                if (WaitForSingleObject(hOldProc, 300) != WAIT_OBJECT_0) {
+                    TerminateProcess(hOldProc, 0);
+                }
+                CloseHandle(hOldProc);
+            }
+        }
+    }
+}
+
 int main(void) {
+    EnableDpiAwareness();
+    CloseExistingInstances();
+
 #ifndef NDEBUG
     if (!GetConsoleWindow()) {
         AllocConsole();
@@ -579,19 +633,25 @@ int main(void) {
     }
     LOG_INFO("System tray NotifyIcon initialized");
 
-    HWND hOverlay = OverlayGetWindow();
-
-    /* Register hotkeys F20, F21, F22 and also run active polling timer */
-    if (!RegisterHotKey(hOverlay, HOTKEY_F20_ID, 0, VK_F20)) {
+    /* Register hotkeys F20, F21, F22 (and optional F19) and also run active polling timer */
+    if (!RegisterHotKey(NULL, HOTKEY_F20_ID, 0, VK_F20)) {
         LOG_ERR("RegisterHotKey(VK_F20) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
     }
-    if (!RegisterHotKey(hOverlay, HOTKEY_F21_ID, 0, VK_F21)) {
+    if (!RegisterHotKey(NULL, HOTKEY_F21_ID, 0, VK_F21)) {
         LOG_ERR("RegisterHotKey(VK_F21) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
     }
-    if (!RegisterHotKey(hOverlay, HOTKEY_F22_ID, 0, VK_F22)) {
+    if (!RegisterHotKey(NULL, HOTKEY_F22_ID, 0, VK_F22)) {
         LOG_ERR("RegisterHotKey(VK_F22) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
     }
-    LOG_INFO("Listening for hotkeys: F20 (toggle inject), F21 (+0.125x), F22 (-0.125x)");
+    BOOL agyEnabled = AgyIsHotkeyEnabled();
+    if (agyEnabled) {
+        if (!RegisterHotKey(NULL, HOTKEY_F19_ID, 0, VK_F19)) {
+            LOG_ERR("RegisterHotKey(VK_F19) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
+        }
+        LOG_INFO("Listening for hotkeys: F19 (agy.exe Enter), F20 (toggle inject), F21 (+0.125x), F22 (-0.125x)");
+    } else {
+        LOG_INFO("Listening for hotkeys: F20 (toggle inject), F21 (+0.125x), F22 (-0.125x) [F19 disabled]");
+    }
 
     UINT_PTR pollTimer = SetTimer(NULL, POLL_TIMER_ID, POLL_INTERVAL_MS, NULL);
 
@@ -604,6 +664,8 @@ int main(void) {
                 TriggerKeyAction(1);
             } else if (msg.wParam == HOTKEY_F22_ID) {
                 TriggerKeyAction(2);
+            } else if (msg.wParam == HOTKEY_F19_ID) {
+                TriggerKeyAction(3);
             }
             continue;
         } else if (msg.message == WM_TIMER && msg.wParam == pollTimer) {
@@ -618,10 +680,11 @@ int main(void) {
     if (pollTimer) {
         KillTimer(NULL, pollTimer);
     }
-    if (hOverlay) {
-        UnregisterHotKey(hOverlay, HOTKEY_F20_ID);
-        UnregisterHotKey(hOverlay, HOTKEY_F21_ID);
-        UnregisterHotKey(hOverlay, HOTKEY_F22_ID);
+    UnregisterHotKey(NULL, HOTKEY_F20_ID);
+    UnregisterHotKey(NULL, HOTKEY_F21_ID);
+    UnregisterHotKey(NULL, HOTKEY_F22_ID);
+    if (agyEnabled) {
+        UnregisterHotKey(NULL, HOTKEY_F19_ID);
     }
 
     NotifyIconCleanup();
