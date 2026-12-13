@@ -10,10 +10,10 @@ static GetTickCount64Type target_GetTickCount64;
 static void* backup;
 
 static ULONGLONG WINAPI HookFunc(void) {
-    LOG(GetTickCount64);
     ULONGLONG now = original();
     double cur_speed = speed;
     if (cur_speed != last_speed) {
+        LogSpeedChangeIfNeeded(cur_speed);
         base_scaled = base_scaled + (ULONGLONG)((now - start) * last_speed);
         start = now;
         last_speed = cur_speed;

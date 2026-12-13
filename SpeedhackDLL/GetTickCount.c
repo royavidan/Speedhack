@@ -10,10 +10,10 @@ static void* target_func;
 static void* backup;
 
 static DWORD WINAPI HookFunc(void) {
-    LOG(GetTickCount);
     DWORD now = original();
     double cur_speed = speed;
     if (cur_speed != last_speed) {
+        LogSpeedChangeIfNeeded(cur_speed);
         base_scaled = base_scaled + (DWORD)((now - start) * last_speed);
         start = now;
         last_speed = cur_speed;

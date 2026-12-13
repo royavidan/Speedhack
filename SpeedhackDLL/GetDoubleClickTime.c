@@ -8,8 +8,9 @@ static void* target_func;
 static void* backup;
 
 static DWORD WINAPI HookFunc(void) {
-    LOG(GetDoubleClickTime);
-    return start * speed;
+    double cur_speed = speed;
+    LogSpeedChangeIfNeeded(cur_speed);
+    return (DWORD)(start * cur_speed);
 }
 
 static void attach() {

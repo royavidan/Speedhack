@@ -137,10 +137,10 @@ static HWND FindAgyWindow(DWORD agyPid, DWORD parentPid) {
     return ctx.bestWnd;
 }
 
-static BOOL SendEnterViaConsoleInput(DWORD agyPid) {
+static BOOL SendKeysViaConsoleInput(DWORD agyPid) {
     /*
-     * Directly attach to agy.exe's console and inject a VK_RETURN KEY_EVENT
-     * into CONIN$ without changing window focus or foreground state.
+     * Directly attach to agy.exe's console and inject VK_RETURN followed by
+     * Ctrl+K KEY_EVENTs into CONIN$ without changing window focus or foreground state.
      */
     if (GetConsoleWindow() != NULL) {
         return FALSE;
@@ -162,29 +162,69 @@ static BOOL SendEnterViaConsoleInput(DWORD agyPid) {
 
     BOOL ok = FALSE;
     if (hConIn != INVALID_HANDLE_VALUE) {
-        INPUT_RECORD recs[2];
+        INPUT_RECORD recs[6];
         memset(recs, 0, sizeof(recs));
 
-        WORD scanCode = (WORD)MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC);
+        WORD enterScan = (WORD)MapVirtualKeyW(VK_RETURN, MAPVK_VK_TO_VSC);
+        WORD ctrlScan  = (WORD)MapVirtualKeyW(VK_CONTROL, MAPVK_VK_TO_VSC);
+        WORD kScan     = (WORD)MapVirtualKeyW('K', MAPVK_VK_TO_VSC);
 
+        /* Enter down */
         recs[0].EventType = KEY_EVENT;
         recs[0].Event.KeyEvent.bKeyDown = TRUE;
         recs[0].Event.KeyEvent.wRepeatCount = 1;
         recs[0].Event.KeyEvent.wVirtualKeyCode = VK_RETURN;
-        recs[0].Event.KeyEvent.wVirtualScanCode = scanCode;
+        recs[0].Event.KeyEvent.wVirtualScanCode = enterScan;
         recs[0].Event.KeyEvent.uChar.UnicodeChar = L'\r';
         recs[0].Event.KeyEvent.dwControlKeyState = 0;
 
+        /* Enter up */
         recs[1].EventType = KEY_EVENT;
         recs[1].Event.KeyEvent.bKeyDown = FALSE;
         recs[1].Event.KeyEvent.wRepeatCount = 1;
         recs[1].Event.KeyEvent.wVirtualKeyCode = VK_RETURN;
-        recs[1].Event.KeyEvent.wVirtualScanCode = scanCode;
+        recs[1].Event.KeyEvent.wVirtualScanCode = enterScan;
         recs[1].Event.KeyEvent.uChar.UnicodeChar = L'\r';
         recs[1].Event.KeyEvent.dwControlKeyState = 0;
 
+        /* Ctrl down */
+        recs[2].EventType = KEY_EVENT;
+        recs[2].Event.KeyEvent.bKeyDown = TRUE;
+        recs[2].Event.KeyEvent.wRepeatCount = 1;
+        recs[2].Event.KeyEvent.wVirtualKeyCode = VK_CONTROL;
+        recs[2].Event.KeyEvent.wVirtualScanCode = ctrlScan;
+        recs[2].Event.KeyEvent.uChar.UnicodeChar = 0;
+        recs[2].Event.KeyEvent.dwControlKeyState = LEFT_CTRL_PRESSED;
+
+        /* K down (Ctrl+K = ASCII 0x0B) */
+        recs[3].EventType = KEY_EVENT;
+        recs[3].Event.KeyEvent.bKeyDown = TRUE;
+        recs[3].Event.KeyEvent.wRepeatCount = 1;
+        recs[3].Event.KeyEvent.wVirtualKeyCode = 'K';
+        recs[3].Event.KeyEvent.wVirtualScanCode = kScan;
+        recs[3].Event.KeyEvent.uChar.UnicodeChar = 0x0B;
+        recs[3].Event.KeyEvent.dwControlKeyState = LEFT_CTRL_PRESSED;
+
+        /* K up */
+        recs[4].EventType = KEY_EVENT;
+        recs[4].Event.KeyEvent.bKeyDown = FALSE;
+        recs[4].Event.KeyEvent.wRepeatCount = 1;
+        recs[4].Event.KeyEvent.wVirtualKeyCode = 'K';
+        recs[4].Event.KeyEvent.wVirtualScanCode = kScan;
+        recs[4].Event.KeyEvent.uChar.UnicodeChar = 0x0B;
+        recs[4].Event.KeyEvent.dwControlKeyState = LEFT_CTRL_PRESSED;
+
+        /* Ctrl up */
+        recs[5].EventType = KEY_EVENT;
+        recs[5].Event.KeyEvent.bKeyDown = FALSE;
+        recs[5].Event.KeyEvent.wRepeatCount = 1;
+        recs[5].Event.KeyEvent.wVirtualKeyCode = VK_CONTROL;
+        recs[5].Event.KeyEvent.wVirtualScanCode = ctrlScan;
+        recs[5].Event.KeyEvent.uChar.UnicodeChar = 0;
+        recs[5].Event.KeyEvent.dwControlKeyState = 0;
+
         DWORD written = 0;
-        ok = WriteConsoleInputW(hConIn, recs, 2, &written) && (written > 0);
+        ok = WriteConsoleInputW(hConIn, recs, 6, &written) && (written == 6);
         CloseHandle(hConIn);
     }
 
@@ -192,16 +232,29 @@ static BOOL SendEnterViaConsoleInput(DWORD agyPid) {
     return ok;
 }
 
-static BOOL SendEnterViaWindowMessage(HWND hwnd) {
+static BOOL SendKeysViaWindowMessage(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) {
         return FALSE;
     }
-    UINT scanCode = MapVirtualKeyA(VK_RETURN, MAPVK_VK_TO_VSC);
-    LPARAM lParamDown = (LPARAM)(1 | (scanCode << 16));
-    LPARAM lParamUp   = (LPARAM)(1 | (scanCode << 16) | (1U << 30) | (1U << 31));
+    UINT enterScan = MapVirtualKeyA(VK_RETURN, MAPVK_VK_TO_VSC);
+    LPARAM lParamEnterDown = (LPARAM)(1 | (enterScan << 16));
+    LPARAM lParamEnterUp   = (LPARAM)(1 | (enterScan << 16) | (1U << 30) | (1U << 31));
 
-    PostMessageA(hwnd, WM_KEYDOWN, VK_RETURN, lParamDown);
-    PostMessageA(hwnd, WM_KEYUP, VK_RETURN, lParamUp);
+    UINT ctrlScan = MapVirtualKeyA(VK_CONTROL, MAPVK_VK_TO_VSC);
+    LPARAM lParamCtrlDown = (LPARAM)(1 | (ctrlScan << 16));
+    LPARAM lParamCtrlUp   = (LPARAM)(1 | (ctrlScan << 16) | (1U << 30) | (1U << 31));
+
+    UINT kScan = MapVirtualKeyA('K', MAPVK_VK_TO_VSC);
+    LPARAM lParamKDown = (LPARAM)(1 | (kScan << 16));
+    LPARAM lParamKUp   = (LPARAM)(1 | (kScan << 16) | (1U << 30) | (1U << 31));
+
+    PostMessageA(hwnd, WM_KEYDOWN, VK_RETURN, lParamEnterDown);
+    PostMessageA(hwnd, WM_KEYUP, VK_RETURN, lParamEnterUp);
+
+    PostMessageA(hwnd, WM_KEYDOWN, VK_CONTROL, lParamCtrlDown);
+    PostMessageA(hwnd, WM_KEYDOWN, 'K', lParamKDown);
+    PostMessageA(hwnd, WM_KEYUP, 'K', lParamKUp);
+    PostMessageA(hwnd, WM_KEYUP, VK_CONTROL, lParamCtrlUp);
     return TRUE;
 }
 
@@ -218,25 +271,25 @@ void AgyHandleHotkey(void) {
     }
 
     /*
-     * 1. Preferred: Write the Enter key event directly into agy.exe's console input
+     * 1. Preferred: Write the Enter and Ctrl+K key events directly into agy.exe's console input
      *    buffer (CONIN$) via AttachConsole + WriteConsoleInputW without switching windows.
      */
-    if (SendEnterViaConsoleInput(agyPid)) {
-        AGY_LOG_INFO("F19 pressed: sent Enter key directly to agy.exe (PID %lu) via console input",
+    if (SendKeysViaConsoleInput(agyPid)) {
+        AGY_LOG_INFO("F19 pressed: sent Enter + Ctrl+K directly to agy.exe (PID %lu) via console input",
                      (unsigned long)agyPid);
         return;
     }
 
     /*
      * 2. Fallback (e.g., in debug builds that already own a console): Post WM_KEYDOWN/WM_KEYUP
-     *    for VK_RETURN directly to agy.exe's window in the background without switching focus.
+     *    for VK_RETURN and Ctrl+K directly to agy.exe's window in the background without switching focus.
      */
     HWND hAgyWnd = FindAgyWindow(agyPid, parentPid);
-    if (SendEnterViaWindowMessage(hAgyWnd)) {
-        AGY_LOG_INFO("F19 pressed: posted Enter key directly to agy.exe window (PID %lu, HWND=%p)",
+    if (SendKeysViaWindowMessage(hAgyWnd)) {
+        AGY_LOG_INFO("F19 pressed: posted Enter + Ctrl+K directly to agy.exe window (PID %lu, HWND=%p)",
                      (unsigned long)agyPid, (void*)hAgyWnd);
     } else {
-        AGY_LOG_ERR("F19 pressed: found agy.exe (PID %lu), but could not send Enter key",
+        AGY_LOG_ERR("F19 pressed: found agy.exe (PID %lu), but could not send Enter + Ctrl+K",
                     (unsigned long)agyPid);
     }
 }

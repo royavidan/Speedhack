@@ -29,6 +29,29 @@ static HFONT g_hFont = NULL;
 static char g_alertText[256] = { 0 };
 static BOOL g_isError = FALSE;
 static DWORD g_alertStartTick = 0;
+static BOOL g_overlayEnabled = (ENABLE_OVERLAY != 0) ? TRUE : FALSE;
+static BOOL g_overlayOverride = FALSE;
+
+static BOOL ParseOverlayEnvBool(const char* val, BOOL* outResult) {
+    if (!val || !val[0]) {
+        return FALSE;
+    }
+    if (_stricmp(val, "0") == 0 ||
+        _stricmp(val, "false") == 0 ||
+        _stricmp(val, "off") == 0 ||
+        _stricmp(val, "no") == 0) {
+        *outResult = FALSE;
+        return TRUE;
+    }
+    if (_stricmp(val, "1") == 0 ||
+        _stricmp(val, "true") == 0 ||
+        _stricmp(val, "on") == 0 ||
+        _stricmp(val, "yes") == 0) {
+        *outResult = TRUE;
+        return TRUE;
+    }
+    return FALSE;
+}
 
 static void ApplyRoundedRegion(HWND hwnd) {
     /*
@@ -297,6 +320,15 @@ static BOOL CreateOverlayWindow(void) {
 BOOL OverlayInit(HINSTANCE hInstance) {
     g_hInstance = hInstance;
 
+    if (!g_overlayOverride) {
+        char buf[64] = { 0 };
+        BOOL envVal = FALSE;
+        DWORD len = GetEnvironmentVariableA(OVERLAY_ENV_VAR, buf, sizeof(buf));
+        if (len > 0 && len < sizeof(buf) && ParseOverlayEnvBool(buf, &envVal)) {
+            g_overlayEnabled = envVal;
+        }
+    }
+
     WNDCLASSEXA wcBreaker;
     memset(&wcBreaker, 0, sizeof(wcBreaker));
     wcBreaker.cbSize = sizeof(WNDCLASSEXA);
@@ -327,7 +359,30 @@ BOOL OverlayInit(HINSTANCE hInstance) {
         );
     }
 
+    if (!g_overlayEnabled) {
+        return TRUE;
+    }
+
     return CreateOverlayWindow();
+}
+
+BOOL OverlayIsEnabled(void) {
+    return g_overlayEnabled;
+}
+
+void OverlaySetEnabled(BOOL enabled) {
+    g_overlayEnabled = enabled ? TRUE : FALSE;
+    g_overlayOverride = TRUE;
+
+    if (!g_overlayEnabled) {
+        if (g_hOverlay && IsWindow(g_hOverlay)) {
+            KillTimer(g_hOverlay, OVERLAY_TIMER_ID);
+            ShowWindow(g_hOverlay, SW_HIDE);
+        }
+        if (g_hFlipBreaker && IsWindow(g_hFlipBreaker)) {
+            ShowWindow(g_hFlipBreaker, SW_HIDE);
+        }
+    }
 }
 
 HWND OverlayGetWindow(void) {
@@ -335,7 +390,9 @@ HWND OverlayGetWindow(void) {
 }
 
 void OverlayShowAlert(const char* message, BOOL isError) {
-    if (!message) return;
+    if (!g_overlayEnabled || !message) {
+        return;
+    }
 
     if (!g_hOverlay || !IsWindow(g_hOverlay)) {
         if (!CreateOverlayWindow()) {

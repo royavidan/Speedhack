@@ -32,10 +32,15 @@
 #define POLL_INTERVAL_MS 25
 #define DEBOUNCE_MS 180
 
+#ifndef DEFAULT_SPEED_STEP
+#define DEFAULT_SPEED_STEP 0.25
+#endif
+
 static ProcessHashMap g_processMap;
 static BOOL g_cleanedUp = FALSE;
 static DWORD g_lastKeyTick[4] = { 0, 0, 0, 0 }; /* 0: F20, 1: F21, 2: F22, 3: F19 */
 static BOOL g_wasKeyDown[4] = { FALSE, FALSE, FALSE, FALSE };
+static double g_speedStep = DEFAULT_SPEED_STEP;
 
 static BOOL FileExists(const char* path) {
     DWORD attr = GetFileAttributesA(path);
@@ -497,9 +502,9 @@ static void TriggerKeyAction(int idx) {
     if (idx == 0) {
         HandleToggleInject();
     } else if (idx == 1) {
-        HandleSpeedChange(0.125);
+        HandleSpeedChange(g_speedStep);
     } else if (idx == 2) {
-        HandleSpeedChange(-0.125);
+        HandleSpeedChange(-g_speedStep);
     } else if (idx == 3) {
         AgyHandleHotkey();
     }
@@ -601,7 +606,41 @@ static void CloseExistingInstances(void) {
     }
 }
 
-int main(void) {
+static void ParseCommandLine(int argc, char* argv[]) {
+    for (int i = 1; i < argc; ++i) {
+        const char* arg = argv[i];
+        if (!arg) continue;
+
+        if (_stricmp(arg, "--overlay") == 0 ||
+            _stricmp(arg, "-overlay") == 0 ||
+            _stricmp(arg, "--overlay=true") == 0 ||
+            _stricmp(arg, "--overlay=1") == 0 ||
+            _stricmp(arg, "--overlay=on") == 0) {
+            OverlaySetEnabled(TRUE);
+        } else if (_stricmp(arg, "--no-overlay") == 0 ||
+                   _stricmp(arg, "--overlay=false") == 0 ||
+                   _stricmp(arg, "--overlay=0") == 0 ||
+                   _stricmp(arg, "--overlay=off") == 0) {
+            OverlaySetEnabled(FALSE);
+        } else if (_strnicmp(arg, "--speed-step=", 13) == 0) {
+            char* endPtr = NULL;
+            double val = strtod(arg + 13, &endPtr);
+            if (endPtr != (arg + 13) && *endPtr == '\0' && val > 0.0) {
+                g_speedStep = val;
+            }
+        } else if (_stricmp(arg, "--speed-step") == 0 && (i + 1) < argc) {
+            const char* nextArg = argv[++i];
+            char* endPtr = NULL;
+            double val = strtod(nextArg, &endPtr);
+            if (endPtr != nextArg && *endPtr == '\0' && val > 0.0) {
+                g_speedStep = val;
+            }
+        }
+    }
+}
+
+int main(int argc, char* argv[]) {
+    ParseCommandLine(argc, argv);
     EnableDpiAwareness();
     CloseExistingInstances();
 
@@ -624,7 +663,7 @@ int main(void) {
         LOG_ERR("OverlayInit failed");
         return 1;
     }
-    LOG_INFO("Overlay window initialized");
+    LOG_INFO("Overlay alerts: %s", OverlayIsEnabled() ? "enabled" : "disabled");
 
     if (!NotifyIconInit(hInstance)) {
         LOG_ERR("NotifyIconInit failed");
@@ -648,9 +687,11 @@ int main(void) {
         if (!RegisterHotKey(NULL, HOTKEY_F19_ID, 0, VK_F19)) {
             LOG_ERR("RegisterHotKey(VK_F19) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
         }
-        LOG_INFO("Listening for hotkeys: F19 (agy.exe Enter), F20 (toggle inject), F21 (+0.125x), F22 (-0.125x)");
+        LOG_INFO("Listening for hotkeys: F19 (agy.exe Enter + Ctrl+K), F20 (toggle inject), F21 (+%.3gx), F22 (-%.3gx)",
+                 g_speedStep, g_speedStep);
     } else {
-        LOG_INFO("Listening for hotkeys: F20 (toggle inject), F21 (+0.125x), F22 (-0.125x) [F19 disabled]");
+        LOG_INFO("Listening for hotkeys: F20 (toggle inject), F21 (+%.3gx), F22 (-%.3gx) [F19 disabled]",
+                 g_speedStep, g_speedStep);
     }
 
     UINT_PTR pollTimer = SetTimer(NULL, POLL_TIMER_ID, POLL_INTERVAL_MS, NULL);

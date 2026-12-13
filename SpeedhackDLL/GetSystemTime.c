@@ -23,12 +23,12 @@ static void NumberToSystemTime(uint64_t num, LPSYSTEMTIME lpSystemTime) {
 }
 
 static void WINAPI HookFunc(LPSYSTEMTIME time) {
-    LOG(GetSystemTime);
     SYSTEMTIME sys;
     original(&sys);
     uint64_t now = SystemTimeToNumber(&sys);
     double cur_speed = speed;
     if (cur_speed != last_speed) {
+        LogSpeedChangeIfNeeded(cur_speed);
         base_scaled = base_scaled + (uint64_t)((now - start) * last_speed);
         start = now;
         last_speed = cur_speed;

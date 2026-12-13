@@ -10,11 +10,11 @@ static void* target_func;
 static void* backup;
 
 static BOOL WINAPI HookFunc(PLARGE_INTEGER time) {
-    LOG(QueryPerformanceCounter);
     LARGE_INTEGER now;
     if (!original(&now)) return 0;
     double cur_speed = speed;
     if (cur_speed != last_speed) {
+        LogSpeedChangeIfNeeded(cur_speed);
         base_scaled = base_scaled + (LONGLONG)((now.QuadPart - start.QuadPart) * last_speed);
         start.QuadPart = now.QuadPart;
         last_speed = cur_speed;

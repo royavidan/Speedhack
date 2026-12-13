@@ -81,6 +81,7 @@ typedef struct PersistentState {
 extern PersistentState* g_persistState;
 
 PersistentState* GetOrInitPersistentState(void);
+void LogSpeedChangeIfNeeded(double curSpeed);
 void* HookFunction(void* target, void* hook);
 void BackupHook(void* backup, void* target);
 
