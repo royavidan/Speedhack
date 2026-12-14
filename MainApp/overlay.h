@@ -19,6 +19,7 @@
 BOOL OverlayInit(HINSTANCE hInstance);
 BOOL OverlayIsEnabled(void);
 void OverlaySetEnabled(BOOL enabled);
+void OverlayConfigure(DWORD durationMs, BYTE maxAlpha, int width, int height, int topOffset);
 HWND OverlayGetWindow(void);
 void OverlayShowAlert(const char* message, BOOL isError);
 void OverlayCleanup(void);

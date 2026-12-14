@@ -11,6 +11,7 @@
 #include "overlay.h"
 #include "notify_icon.h"
 #include "agy_helper.h"
+#include "config.h"
 #include "../Injector/injector.h"
 
 #ifdef NDEBUG
@@ -37,8 +38,9 @@
 #endif
 
 static ProcessHashMap g_processMap;
+static AppConfig g_config;
 static BOOL g_cleanedUp = FALSE;
-static DWORD g_lastKeyTick[4] = { 0, 0, 0, 0 }; /* 0: F20, 1: F21, 2: F22, 3: F19 */
+static DWORD g_lastKeyTick[4] = { 0, 0, 0, 0 }; /* 0: Toggle, 1: SpeedUp, 2: SpeedDown, 3: AGY */
 static BOOL g_wasKeyDown[4] = { FALSE, FALSE, FALSE, FALSE };
 static double g_speedStep = DEFAULT_SPEED_STEP;
 
@@ -380,6 +382,64 @@ static BOOL ModifyRemoteSpeed(DWORD pid, DWORD hModule, BOOL is64Bit, double del
     return ok;
 }
 
+/*
+ * Calls RemoteSetSpeed in the injected SpeedhackDLL to apply the configured initial speed.
+ */
+static BOOL SetRemoteSpeed(DWORD pid, DWORD hModule, BOOL is64Bit, double targetSpeed) {
+    DWORD rvaSet = GetDllExportRva(is64Bit, "RemoteSetSpeed");
+    if (rvaSet == 0) {
+        return FALSE;
+    }
+
+    DWORD desiredAccess = PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION |
+                          PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ;
+    HANDLE hProcess = OpenProcess(desiredAccess, FALSE, pid);
+    if (!hProcess) {
+        LOG_ERR("OpenProcess failed for PID %lu in SetRemoteSpeed (err=%lu)",
+                (unsigned long)pid, (unsigned long)GetLastError());
+        return FALSE;
+    }
+
+    LPVOID remoteDouble = VirtualAllocEx(hProcess, NULL, sizeof(double), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remoteDouble) {
+        LOG_ERR("VirtualAllocEx failed in PID %lu (err=%lu)", (unsigned long)pid, (unsigned long)GetLastError());
+        CloseHandle(hProcess);
+        return FALSE;
+    }
+
+    if (!WriteProcessMemory(hProcess, remoteDouble, &targetSpeed, sizeof(double), NULL)) {
+        LOG_ERR("WriteProcessMemory failed in PID %lu (err=%lu)", (unsigned long)pid, (unsigned long)GetLastError());
+        VirtualFreeEx(hProcess, remoteDouble, 0, MEM_RELEASE);
+        CloseHandle(hProcess);
+        return FALSE;
+    }
+
+    LPTHREAD_START_ROUTINE remoteFunc = (LPTHREAD_START_ROUTINE)((uintptr_t)hModule + (uintptr_t)rvaSet);
+    LOG_INFO("Calling RemoteSetSpeed at %p (speed=%.3f) in PID %lu", (void*)remoteFunc, targetSpeed, (unsigned long)pid);
+
+    HANDLE hThread = CreateRemoteThread(hProcess, NULL, 0, remoteFunc, remoteDouble, 0, NULL);
+    if (!hThread) {
+        LOG_ERR("CreateRemoteThread failed in PID %lu (err=%lu)", (unsigned long)pid, (unsigned long)GetLastError());
+        VirtualFreeEx(hProcess, remoteDouble, 0, MEM_RELEASE);
+        CloseHandle(hProcess);
+        return FALSE;
+    }
+
+    DWORD waitRes = WaitForSingleObject(hThread, 5000);
+    DWORD threadExit = 0;
+    BOOL ok = (waitRes == WAIT_OBJECT_0) && GetExitCodeThread(hThread, &threadExit) && (threadExit != 0);
+
+    CloseHandle(hThread);
+    VirtualFreeEx(hProcess, remoteDouble, 0, MEM_RELEASE);
+    CloseHandle(hProcess);
+
+    if (!ok) {
+        LOG_ERR("RemoteSetSpeed thread failed or timed out in PID %lu (waitRes=%lu, exitCode=%lu)",
+                (unsigned long)pid, (unsigned long)waitRes, (unsigned long)threadExit);
+    }
+    return ok;
+}
+
 static BOOL GetForegroundTargetPid(DWORD* outPid) {
     HWND fgWnd = GetForegroundWindow();
     if (!fgWnd) {
@@ -397,7 +457,7 @@ static BOOL GetForegroundTargetPid(DWORD* outPid) {
 }
 
 static void HandleToggleInject(void) {
-    LOG_INFO("F20 pressed: toggling injection for foreground window");
+    LOG_INFO("%s pressed: toggling injection for foreground window", g_config.keyToggleInject.label);
     DWORD pid = 0;
     if (!GetForegroundTargetPid(&pid)) {
         OverlayShowAlert("Error: No active target window", TRUE);
@@ -454,15 +514,23 @@ static void HandleToggleInject(void) {
             return;
         }
 
-        LOG_INFO("Successfully injected into PID %lu (HANDLE=0x%lX)", (unsigned long)pid, (unsigned long)exitCode);
-        snprintf(msg, sizeof(msg), "Speedhack ON: 2.000x (PID %lu)", (unsigned long)pid);
+        double appliedSpeed = 2.0;
+        if (g_config.initialSpeed != 2.0) {
+            if (SetRemoteSpeed(pid, exitCode, is64Bit, g_config.initialSpeed)) {
+                appliedSpeed = g_config.initialSpeed;
+            }
+        }
+
+        LOG_INFO("Successfully injected into PID %lu (HANDLE=0x%lX, speed=%.3fx)",
+                 (unsigned long)pid, (unsigned long)exitCode, appliedSpeed);
+        snprintf(msg, sizeof(msg), "Speedhack ON: %.3fx (PID %lu)", appliedSpeed, (unsigned long)pid);
         OverlayShowAlert(msg, FALSE);
     }
 }
 
 static void HandleSpeedChange(double delta) {
     LOG_INFO("%s pressed: changing foreground process speed by %+.3f",
-             (delta > 0.0) ? "F21" : "F22", delta);
+             (delta > 0.0) ? g_config.keySpeedUp.label : g_config.keySpeedDown.label, delta);
     DWORD pid = 0;
     if (!GetForegroundTargetPid(&pid)) {
         return;
@@ -494,7 +562,7 @@ static void HandleSpeedChange(double delta) {
 
 static void TriggerKeyAction(int idx) {
     DWORD now = GetTickCount();
-    if (now - g_lastKeyTick[idx] < DEBOUNCE_MS) {
+    if (now - g_lastKeyTick[idx] < g_config.debounceMs) {
         return;
     }
     g_lastKeyTick[idx] = now;
@@ -544,11 +612,39 @@ static BOOL WINAPI ConsoleCtrlHandler(DWORD ctrlType) {
     }
 }
 
+static BOOL IsHotkeyDown(const HotkeyBinding* binding) {
+    if (!binding || binding->vk == 0) {
+        return FALSE;
+    }
+    if ((GetAsyncKeyState((int)binding->vk) & 0x8000) == 0) {
+        return FALSE;
+    }
+    if ((binding->modifiers & MOD_CONTROL) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0) {
+        return FALSE;
+    }
+    if ((binding->modifiers & MOD_ALT) && (GetAsyncKeyState(VK_MENU) & 0x8000) == 0) {
+        return FALSE;
+    }
+    if ((binding->modifiers & MOD_SHIFT) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0) {
+        return FALSE;
+    }
+    if ((binding->modifiers & MOD_WIN) &&
+        ((GetAsyncKeyState(VK_LWIN) & 0x8000) == 0 && (GetAsyncKeyState(VK_RWIN) & 0x8000) == 0)) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
 static void PollHotkeys(void) {
-    const int vkeys[4] = { VK_F20, VK_F21, VK_F22, VK_F19 };
+    const HotkeyBinding* bindings[4] = {
+        &g_config.keyToggleInject,
+        &g_config.keySpeedUp,
+        &g_config.keySpeedDown,
+        &g_config.keyAgyShortcut
+    };
     int count = AgyIsHotkeyEnabled() ? 4 : 3;
     for (int i = 0; i < count; ++i) {
-        BOOL down = (GetAsyncKeyState(vkeys[i]) & 0x8000) != 0;
+        BOOL down = IsHotkeyDown(bindings[i]);
         if (down && !g_wasKeyDown[i]) {
             g_wasKeyDown[i] = TRUE;
             TriggerKeyAction(i);
@@ -640,6 +736,23 @@ static void ParseCommandLine(int argc, char* argv[]) {
 }
 
 int main(int argc, char* argv[]) {
+    char configErr[512] = { 0 };
+    if (!ConfigLoad(&g_config, configErr, sizeof(configErr))) {
+        MessageBoxA(NULL, configErr, "Speedhack Configuration Error", MB_OK | MB_ICONERROR);
+        return 1;
+    }
+
+    g_speedStep = g_config.speedStep;
+    OverlaySetEnabled(g_config.overlayEnabled);
+    OverlayConfigure(
+        g_config.overlayDurationMs,
+        g_config.overlayAlpha,
+        g_config.overlayWidth,
+        g_config.overlayHeight,
+        g_config.overlayTopOffset
+    );
+    AgySetHotkeyEnabled(g_config.agyHotkeyEnabled);
+
     ParseCommandLine(argc, argv);
     EnableDpiAwareness();
     CloseExistingInstances();
@@ -652,6 +765,7 @@ int main(int argc, char* argv[]) {
     freopen("CONOUT$", "w", stderr);
     SetConsoleTitleA("Speedhack Debug Console");
     LOG_INFO("Speedhack MainApp (DEBUG) started (PID=%lu)", (unsigned long)GetCurrentProcessId());
+    LOG_INFO("Loaded configuration from: %s", g_config.loadedPath);
 #endif
 
     HINSTANCE hInstance = GetModuleHandleA(NULL);
@@ -672,29 +786,40 @@ int main(int argc, char* argv[]) {
     }
     LOG_INFO("System tray NotifyIcon initialized");
 
-    /* Register hotkeys F20, F21, F22 (and optional F19) and also run active polling timer */
-    if (!RegisterHotKey(NULL, HOTKEY_F20_ID, 0, VK_F20)) {
-        LOG_ERR("RegisterHotKey(VK_F20) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
+    /* Register configured hotkeys and also run active polling timer */
+    if (!RegisterHotKey(NULL, HOTKEY_F20_ID, g_config.keyToggleInject.modifiers, g_config.keyToggleInject.vk)) {
+        LOG_ERR("RegisterHotKey(%s) failed (err=%lu), relying on active polling",
+                g_config.keyToggleInject.label, (unsigned long)GetLastError());
     }
-    if (!RegisterHotKey(NULL, HOTKEY_F21_ID, 0, VK_F21)) {
-        LOG_ERR("RegisterHotKey(VK_F21) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
+    if (!RegisterHotKey(NULL, HOTKEY_F21_ID, g_config.keySpeedUp.modifiers, g_config.keySpeedUp.vk)) {
+        LOG_ERR("RegisterHotKey(%s) failed (err=%lu), relying on active polling",
+                g_config.keySpeedUp.label, (unsigned long)GetLastError());
     }
-    if (!RegisterHotKey(NULL, HOTKEY_F22_ID, 0, VK_F22)) {
-        LOG_ERR("RegisterHotKey(VK_F22) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
+    if (!RegisterHotKey(NULL, HOTKEY_F22_ID, g_config.keySpeedDown.modifiers, g_config.keySpeedDown.vk)) {
+        LOG_ERR("RegisterHotKey(%s) failed (err=%lu), relying on active polling",
+                g_config.keySpeedDown.label, (unsigned long)GetLastError());
     }
     BOOL agyEnabled = AgyIsHotkeyEnabled();
     if (agyEnabled) {
-        if (!RegisterHotKey(NULL, HOTKEY_F19_ID, 0, VK_F19)) {
-            LOG_ERR("RegisterHotKey(VK_F19) failed (err=%lu), relying on active polling", (unsigned long)GetLastError());
+        if (!RegisterHotKey(NULL, HOTKEY_F19_ID, g_config.keyAgyShortcut.modifiers, g_config.keyAgyShortcut.vk)) {
+            LOG_ERR("RegisterHotKey(%s) failed (err=%lu), relying on active polling",
+                    g_config.keyAgyShortcut.label, (unsigned long)GetLastError());
         }
-        LOG_INFO("Listening for hotkeys: F19 (agy.exe Enter + Ctrl+K), F20 (toggle inject), F21 (+%.3gx), F22 (-%.3gx)",
-                 g_speedStep, g_speedStep);
+        LOG_INFO("Listening for hotkeys: %s (agy.exe Enter + Ctrl+K), %s (toggle inject, initial %.3gx), %s (+%.3gx), %s (-%.3gx)",
+                 g_config.keyAgyShortcut.label,
+                 g_config.keyToggleInject.label,
+                 g_config.initialSpeed,
+                 g_config.keySpeedUp.label, g_speedStep,
+                 g_config.keySpeedDown.label, g_speedStep);
     } else {
-        LOG_INFO("Listening for hotkeys: F20 (toggle inject), F21 (+%.3gx), F22 (-%.3gx) [F19 disabled]",
-                 g_speedStep, g_speedStep);
+        LOG_INFO("Listening for hotkeys: %s (toggle inject, initial %.3gx), %s (+%.3gx), %s (-%.3gx) [AGY shortcut disabled]",
+                 g_config.keyToggleInject.label,
+                 g_config.initialSpeed,
+                 g_config.keySpeedUp.label, g_speedStep,
+                 g_config.keySpeedDown.label, g_speedStep);
     }
 
-    UINT_PTR pollTimer = SetTimer(NULL, POLL_TIMER_ID, POLL_INTERVAL_MS, NULL);
+    UINT_PTR pollTimer = SetTimer(NULL, POLL_TIMER_ID, g_config.pollIntervalMs, NULL);
 
     MSG msg;
     while (GetMessageA(&msg, NULL, 0, 0) > 0) {

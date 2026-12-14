@@ -7,8 +7,8 @@ DEBUG_FLAGS = $(COMMON_FLAGS) -g -O0 -mconsole
 
 LDFLAGS = -luser32 -lgdi32 -lshell32 -ladvapi32 -ldwmapi -lkernel32
 
-SRCS = main.c hashmap.c overlay.c notify_icon.c agy_helper.c
-HEADERS = hashmap.h overlay.h notify_icon.h agy_helper.h resource.h ../Injector/injector.h
+SRCS = main.c hashmap.c overlay.c notify_icon.c agy_helper.c config.c
+HEADERS = hashmap.h overlay.h notify_icon.h agy_helper.h config.h resource.h ../Injector/injector.h
 RES_OBJ = resource.o
 
 TARGET = speedhack.exe

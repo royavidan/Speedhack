@@ -18,4 +18,5 @@
 #define AGY_HOTKEY_ENV_VAR_ALT "AGY_HOTKEY"
 
 BOOL AgyIsHotkeyEnabled(void);
+void AgySetHotkeyEnabled(BOOL enabled);
 void AgyHandleHotkey(void);

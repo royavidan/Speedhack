@@ -39,7 +39,19 @@ static BOOL ParseEnvBool(const char* val, BOOL* outResult) {
     return FALSE;
 }
 
+static BOOL g_agyHotkeyEnabled = (ENABLE_AGY_HOTKEY != 0) ? TRUE : FALSE;
+static BOOL g_agyHotkeyOverride = FALSE;
+
+void AgySetHotkeyEnabled(BOOL enabled) {
+    g_agyHotkeyEnabled = enabled ? TRUE : FALSE;
+    g_agyHotkeyOverride = TRUE;
+}
+
 BOOL AgyIsHotkeyEnabled(void) {
+    if (g_agyHotkeyOverride) {
+        return g_agyHotkeyEnabled;
+    }
+
     char buf[64] = { 0 };
     BOOL envVal = FALSE;
 
@@ -53,7 +65,7 @@ BOOL AgyIsHotkeyEnabled(void) {
         return envVal;
     }
 
-    return (ENABLE_AGY_HOTKEY != 0) ? TRUE : FALSE;
+    return g_agyHotkeyEnabled;
 }
 
 static BOOL FindAgyProcess(DWORD* outAgyPid, DWORD* outParentPid) {

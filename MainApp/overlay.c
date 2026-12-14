@@ -31,6 +31,11 @@ static BOOL g_isError = FALSE;
 static DWORD g_alertStartTick = 0;
 static BOOL g_overlayEnabled = (ENABLE_OVERLAY != 0) ? TRUE : FALSE;
 static BOOL g_overlayOverride = FALSE;
+static DWORD g_overlayDurationMs = OVERLAY_DURATION;
+static BYTE g_overlayMaxAlpha = OVERLAY_MAX_ALPHA;
+static int g_overlayWidth = OVERLAY_WIDTH;
+static int g_overlayHeight = OVERLAY_HEIGHT;
+static int g_overlayTopOffset = OVERLAY_TOP_OFFSET;
 
 static BOOL ParseOverlayEnvBool(const char* val, BOOL* outResult) {
     if (!val || !val[0]) {
@@ -58,7 +63,7 @@ static void ApplyRoundedRegion(HWND hwnd) {
      * Equivalent of CSS border-radius: 50% pill/capsule corner radius
      * (semicircular ends where corner ellipse diameter = height).
      */
-    HRGN hRgn = CreateRoundRectRgn(0, 0, OVERLAY_WIDTH + 1, OVERLAY_HEIGHT + 1, OVERLAY_HEIGHT, OVERLAY_HEIGHT);
+    HRGN hRgn = CreateRoundRectRgn(0, 0, g_overlayWidth + 1, g_overlayHeight + 1, g_overlayHeight, g_overlayHeight);
     if (hRgn) {
         if (!SetWindowRgn(hwnd, hRgn, TRUE)) {
             DeleteObject(hRgn);
@@ -188,16 +193,16 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_TIMER:
             if (wParam == OVERLAY_TIMER_ID) {
                 DWORD elapsed = GetTickCount() - g_alertStartTick;
-                if (elapsed >= OVERLAY_DURATION) {
+                if (elapsed >= g_overlayDurationMs) {
                     KillTimer(hwnd, OVERLAY_TIMER_ID);
                     ShowWindow(hwnd, SW_HIDE);
                     if (g_hFlipBreaker && IsWindow(g_hFlipBreaker)) {
                         ShowWindow(g_hFlipBreaker, SW_HIDE);
                     }
                 } else {
-                    /* Disappear smoothly over 2 seconds */
-                    DWORD remaining = OVERLAY_DURATION - elapsed;
-                    BYTE alpha = (BYTE)((OVERLAY_MAX_ALPHA * remaining) / OVERLAY_DURATION);
+                    /* Disappear smoothly over configured duration */
+                    DWORD remaining = g_overlayDurationMs - elapsed;
+                    BYTE alpha = (BYTE)((g_overlayMaxAlpha * remaining) / g_overlayDurationMs);
                     if (alpha < 1) alpha = 1;
                     SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
 
@@ -280,8 +285,8 @@ static LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
 static BOOL CreateOverlayWindow(void) {
     int screenWidth = GetSystemMetrics(SM_CXSCREEN);
-    int posX = (screenWidth - OVERLAY_WIDTH) / 2;
-    int posY = OVERLAY_TOP_OFFSET;
+    int posX = (screenWidth - g_overlayWidth) / 2;
+    int posY = g_overlayTopOffset;
 
     DWORD breakerExStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     DWORD overlayExStyle = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -292,7 +297,7 @@ static BOOL CreateOverlayWindow(void) {
             FLIP_BREAKER_CLASS_NAME,
             "",
             WS_POPUP,
-            posX + OVERLAY_WIDTH / 2, posY + OVERLAY_HEIGHT / 2,
+            posX + g_overlayWidth / 2, posY + g_overlayHeight / 2,
             2, 2,
             NULL, NULL, g_hInstance, NULL
         );
@@ -304,7 +309,7 @@ static BOOL CreateOverlayWindow(void) {
         "SpeedhackOverlay",
         WS_POPUP,
         posX, posY,
-        OVERLAY_WIDTH, OVERLAY_HEIGHT,
+        g_overlayWidth, g_overlayHeight,
         NULL, NULL, g_hInstance, NULL
     );
 
@@ -313,7 +318,7 @@ static BOOL CreateOverlayWindow(void) {
     }
 
     ApplyRoundedRegion(g_hOverlay);
-    SetLayeredWindowAttributes(g_hOverlay, 0, OVERLAY_MAX_ALPHA, LWA_ALPHA);
+    SetLayeredWindowAttributes(g_hOverlay, 0, g_overlayMaxAlpha, LWA_ALPHA);
     return TRUE;
 }
 
@@ -385,6 +390,14 @@ void OverlaySetEnabled(BOOL enabled) {
     }
 }
 
+void OverlayConfigure(DWORD durationMs, BYTE maxAlpha, int width, int height, int topOffset) {
+    if (durationMs >= 100) g_overlayDurationMs = durationMs;
+    if (maxAlpha >= 1) g_overlayMaxAlpha = maxAlpha;
+    if (width >= 80) g_overlayWidth = width;
+    if (height >= 24) g_overlayHeight = height;
+    if (topOffset >= 0) g_overlayTopOffset = topOffset;
+}
+
 HWND OverlayGetWindow(void) {
     return g_hOverlay;
 }
@@ -414,8 +427,8 @@ void OverlayShowAlert(const char* message, BOOL isError) {
     int screenW = GetSystemMetrics(SM_CXSCREEN);
     int screenH = GetSystemMetrics(SM_CYSCREEN);
     RECT monRect = { 0, 0, screenW, screenH };
-    int posX = (screenW - OVERLAY_WIDTH) / 2;
-    int posY = OVERLAY_TOP_OFFSET;
+    int posX = (screenW - g_overlayWidth) / 2;
+    int posY = g_overlayTopOffset;
 
     HMONITOR hMon = MonitorFromWindow(fgRoot ? fgRoot : g_hOverlay, MONITOR_DEFAULTTONEAREST);
     if (hMon) {
@@ -425,8 +438,8 @@ void OverlayShowAlert(const char* message, BOOL isError) {
         if (GetMonitorInfoA(hMon, &mi)) {
             monRect = mi.rcMonitor;
             int monWidth = mi.rcMonitor.right - mi.rcMonitor.left;
-            posX = mi.rcMonitor.left + (monWidth - OVERLAY_WIDTH) / 2;
-            posY = mi.rcMonitor.top + OVERLAY_TOP_OFFSET;
+            posX = mi.rcMonitor.left + (monWidth - g_overlayWidth) / 2;
+            posY = mi.rcMonitor.top + g_overlayTopOffset;
         }
     }
 
@@ -437,21 +450,21 @@ void OverlayShowAlert(const char* message, BOOL isError) {
         SetWindowPos(
             g_hFlipBreaker,
             HWND_TOPMOST,
-            posX + OVERLAY_WIDTH / 2,
-            posY + OVERLAY_HEIGHT / 2,
+            posX + g_overlayWidth / 2,
+            posY + g_overlayHeight / 2,
             2, 2,
             SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
         );
     }
 
     ApplyRoundedRegion(g_hOverlay);
-    SetLayeredWindowAttributes(g_hOverlay, 0, OVERLAY_MAX_ALPHA, LWA_ALPHA);
+    SetLayeredWindowAttributes(g_hOverlay, 0, g_overlayMaxAlpha, LWA_ALPHA);
 
     SetWindowPos(
         g_hOverlay,
         HWND_TOPMOST,
         posX, posY,
-        OVERLAY_WIDTH, OVERLAY_HEIGHT,
+        g_overlayWidth, g_overlayHeight,
         SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER
     );
     RedrawWindow(g_hOverlay, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME);
